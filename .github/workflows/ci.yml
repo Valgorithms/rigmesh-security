@@ -24,5 +24,29 @@ jobs:
           php-version: '8.6'
           extensions: sodium
           coverage: none
+      - name: Apply optional protocol dependency override
+        if: vars.RIGMESH_PROTOCOL_REPO != '' || vars.RIGMESH_PROTOCOL_REF != ''
+        shell: bash
+        env:
+          RIGMESH_PROTOCOL_REPO: ${{ vars.RIGMESH_PROTOCOL_REPO }}
+          RIGMESH_PROTOCOL_REF: ${{ vars.RIGMESH_PROTOCOL_REF }}
+        run: |
+          php -r '
+          $data = json_decode(file_get_contents("composer.json"), true, 512, JSON_THROW_ON_ERROR);
+          $repoUrl = getenv("RIGMESH_PROTOCOL_REPO");
+          if ($repoUrl !== false && $repoUrl !== "") {
+              foreach ($data["repositories"] as &$repo) {
+                  if (($repo["url"] ?? "") === "https://github.com/Valgorithms/rigmesh-protocol.git") {
+                      $repo["url"] = $repoUrl;
+                  }
+              }
+              unset($repo);
+          }
+          $ref = getenv("RIGMESH_PROTOCOL_REF");
+          if ($ref !== false && $ref !== "") {
+              $data["require"]["valgorithms/rigmesh-protocol"] = $ref;
+          }
+          file_put_contents("composer.json", json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+          '
       - run: composer install --no-interaction --prefer-dist
       - run: composer test

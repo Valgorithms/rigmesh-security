@@ -153,4 +153,78 @@ final class SecurityTest extends TestCase
         $npuOnly->triggerEmergencyStop();
         self::assertFalse($npuOnly->authorize($peer, CapabilityScope::Observe)->allowed);
     }
+
+    public function testSharePolicyEnforcesStorageScopesAllowlistTransferCapBatteryAndKillSwitch(): void
+    {
+        $peerId = DeviceIdentity::generate();
+        $trust = new TrustStore();
+        $readOnlyPeer = $trust->trust($peerId->publicKey, 'reader', [CapabilityScope::StorageRead]);
+        $rwPeerId = DeviceIdentity::generate();
+        $rwPeer = $trust->trust($rwPeerId->publicKey, 'writer', [
+            CapabilityScope::StorageRead,
+            CapabilityScope::StorageWrite,
+            CapabilityScope::StorageDelete,
+        ]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::StorageRead, CapabilityScope::StorageWrite, CapabilityScope::StorageDelete],
+            allowedStorageShares: ['models', 'captures'],
+            maxTransferBytesPerOp: 1_048_576,
+            allowStorageWriteOnBattery: false,
+        );
+
+        // Read-only peer can read allowlisted share within cap, cannot write or delete
+        self::assertTrue($policy->authorize($readOnlyPeer, CapabilityScope::StorageRead, [
+            'share_id' => 'models',
+            'transfer_bytes' => 4_096,
+            'on_battery' => true,
+        ])->allowed);
+        self::assertFalse($policy->authorize($readOnlyPeer, CapabilityScope::StorageWrite, [
+            'share_id' => 'models',
+            'transfer_bytes' => 4_096,
+        ])->allowed);
+        self::assertFalse($policy->authorize($readOnlyPeer, CapabilityScope::StorageDelete, [
+            'share_id' => 'models',
+        ])->allowed);
+
+        // Non-allowlisted share denied
+        self::assertFalse($policy->authorize($rwPeer, CapabilityScope::StorageRead, [
+            'share_id' => 'private',
+        ])->allowed);
+
+        // Transfer cap enforced
+        self::assertFalse($policy->authorize($rwPeer, CapabilityScope::StorageWrite, [
+            'share_id' => 'models',
+            'transfer_bytes' => 2_097_152,
+        ])->allowed);
+
+        // Battery blocks write/delete when allowStorageWriteOnBattery is false
+        self::assertFalse($policy->authorize($rwPeer, CapabilityScope::StorageWrite, [
+            'share_id' => 'models',
+            'transfer_bytes' => 1_024,
+            'on_battery' => true,
+        ])->allowed);
+        self::assertFalse($policy->authorize($rwPeer, CapabilityScope::StorageDelete, [
+            'share_id' => 'models',
+            'on_battery' => true,
+        ])->allowed);
+
+        // Allowed off battery
+        self::assertTrue($policy->authorize($rwPeer, CapabilityScope::StorageWrite, [
+            'share_id' => 'captures',
+            'transfer_bytes' => 1_048_576,
+            'on_battery' => false,
+        ])->allowed);
+        self::assertTrue($policy->authorize($rwPeer, CapabilityScope::StorageDelete, [
+            'share_id' => 'captures',
+            'on_battery' => false,
+        ])->allowed);
+
+        // Emergency stop immediately blocks reads too
+        $policy->triggerEmergencyStop();
+        self::assertFalse($policy->authorize($readOnlyPeer, CapabilityScope::StorageRead, [
+            'share_id' => 'models',
+        ])->allowed);
+    }
 }

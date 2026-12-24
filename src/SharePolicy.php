@@ -19,6 +19,7 @@ final class SharePolicy
      * @param list<CapabilityScope> $enabledScopes
      * @param list<DeviceKind> $allowedDeviceKinds
      * @param list<string> $allowedWorkloads
+     * @param list<string> $allowedStorageShares
      */
     public function __construct(
         public readonly bool $networkEnabled = false,
@@ -28,6 +29,9 @@ final class SharePolicy
         public readonly int $maxDutyCyclePercent = 50,
         public readonly bool $allowOnBattery = false,
         public readonly int $minBatteryPercent = 40,
+        public readonly array $allowedStorageShares = [],
+        public readonly int $maxTransferBytesPerOp = 67_108_864,
+        public readonly bool $allowStorageWriteOnBattery = false,
     ) {
     }
 
@@ -57,7 +61,9 @@ final class SharePolicy
      *   workload_id?: string,
      *   current_duty_percent?: float,
      *   on_battery?: bool,
-     *   battery_percent?: int
+     *   battery_percent?: int,
+     *   share_id?: string,
+     *   transfer_bytes?: int
      * } $context
      */
     public function authorize(TrustedPeer $peer, CapabilityScope $scope, array $context = []): PolicyDecision
@@ -100,6 +106,39 @@ final class SharePolicy
 
             if (isset($context['workload_id']) && $this->allowedWorkloads !== [] && !in_array($context['workload_id'], $this->allowedWorkloads, true)) {
                 return new PolicyDecision(false, "Workload '{$context['workload_id']}' is not allowlisted.");
+            }
+        }
+
+        if (
+            $scope === CapabilityScope::StorageRead
+            || $scope === CapabilityScope::StorageWrite
+            || $scope === CapabilityScope::StorageDelete
+        ) {
+            if (
+                isset($context['share_id'])
+                && $this->allowedStorageShares !== []
+                && !in_array((string) $context['share_id'], $this->allowedStorageShares, true)
+            ) {
+                return new PolicyDecision(false, "Storage share '{$context['share_id']}' is not allowlisted.");
+            }
+
+            if (
+                $this->maxTransferBytesPerOp > 0
+                && isset($context['transfer_bytes'])
+                && (int) $context['transfer_bytes'] > $this->maxTransferBytesPerOp
+            ) {
+                return new PolicyDecision(
+                    false,
+                    "Transfer size ({$context['transfer_bytes']} bytes) exceeds per-op cap ({$this->maxTransferBytesPerOp} bytes)."
+                );
+            }
+
+            if (
+                ($scope === CapabilityScope::StorageWrite || $scope === CapabilityScope::StorageDelete)
+                && ($context['on_battery'] ?? false) === true
+                && !$this->allowStorageWriteOnBattery
+            ) {
+                return new PolicyDecision(false, 'Refusing remote storage write/delete while running on battery.');
             }
         }
 
