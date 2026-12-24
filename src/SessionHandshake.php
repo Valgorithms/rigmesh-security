@@ -53,7 +53,7 @@ final class SessionHandshake
      *
      * @param array<string, mixed> $peerHello
      */
-    public function complete(array $peerHello): SecureSession
+    public function complete(array $peerHello, bool $allowOutOfOrderWindow = false, ?int $nowUnix = null): SecureSession
     {
         $expectedPeerRole = $this->isServer ? 'client' : 'server';
         if (($peerHello['role'] ?? '') !== $expectedPeerRole) {
@@ -74,8 +74,8 @@ final class SessionHandshake
 
         $peerId = DeviceIdentity::peerIdFromPublicKey($peerEdPub);
         $trusted = $this->trustStore->get($peerId);
-        if ($trusted === null || $trusted->revoked || !hash_equals($trusted->publicKey, $peerEdPub)) {
-            throw new RuntimeException("Peer '{$peerId}' is not trusted or has been revoked.");
+        if ($trusted === null || $trusted->revoked || $trusted->isExpired($nowUnix) || !hash_equals($trusted->publicKey, $peerEdPub)) {
+            throw new RuntimeException("Peer '{$peerId}' is not trusted, expired, or has been revoked.");
         }
 
         $transcript = self::helloTranscript($expectedPeerRole, $peerEdPub, $peerKxPub, $peerSalt);
@@ -101,6 +101,7 @@ final class SessionHandshake
             rxSalt: $peerSalt,
             txDirTag: $txDir,
             rxDirTag: $rxDir,
+            allowOutOfOrderWindow: $allowOutOfOrderWindow,
         );
     }
 
