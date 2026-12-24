@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace Valgorithms\Rigmesh\Security;
 
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
 
 /**
- * Explicit per-peer trust store with individual peer revocation.
+ * Explicit per-peer trust store with trust tiers, expiration, and individual peer revocation.
  */
 final class TrustStore
 {
@@ -16,11 +17,18 @@ final class TrustStore
 
     /**
      * @param list<CapabilityScope> $grantedScopes
+     * @param list<string> $allowedApplications
      */
-    public function trust(string $publicKey, string $label, array $grantedScopes = []): TrustedPeer
-    {
+    public function trust(
+        string $publicKey,
+        string $label,
+        array $grantedScopes = [],
+        PeerTrustTier $trustTier = PeerTrustTier::OwnerDevice,
+        ?int $expiresAtUnix = null,
+        array $allowedApplications = [],
+    ): TrustedPeer {
         $peerId = DeviceIdentity::peerIdFromPublicKey($publicKey);
-        $peer = new TrustedPeer($peerId, $publicKey, $label, $grantedScopes, false);
+        $peer = new TrustedPeer($peerId, $publicKey, $label, $grantedScopes, false, $trustTier, $expiresAtUnix, $allowedApplications);
         $this->peers[$peerId] = $peer;
 
         return $peer;
@@ -33,7 +41,16 @@ final class TrustStore
         }
 
         $old = $this->peers[$peerId];
-        $this->peers[$peerId] = new TrustedPeer($old->peerId, $old->publicKey, $old->label, [], true);
+        $this->peers[$peerId] = new TrustedPeer(
+            $old->peerId,
+            $old->publicKey,
+            $old->label,
+            [],
+            true,
+            $old->trustTier,
+            $old->expiresAtUnix,
+            $old->allowedApplications,
+        );
 
         return true;
     }
@@ -43,11 +60,11 @@ final class TrustStore
         return $this->peers[$peerId] ?? null;
     }
 
-    public function isTrusted(string $peerId): bool
+    public function isTrusted(string $peerId, ?int $nowUnix = null): bool
     {
         $peer = $this->peers[$peerId] ?? null;
 
-        return $peer !== null && !$peer->revoked;
+        return $peer !== null && !$peer->revoked && !$peer->isExpired($nowUnix);
     }
 
     /**

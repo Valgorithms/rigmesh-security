@@ -6,10 +6,12 @@ namespace Valgorithms\Rigmesh\Security;
 
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\DeviceKind;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
 
 /**
  * Owner-controlled resource sharing and remote-control policy.
- * Default-closed: nothing is exposed to the network until explicitly enabled.
+ * Default-closed: nothing is exposed to the network or WAN until explicitly enabled.
  */
 final class SharePolicy
 {
@@ -20,6 +22,7 @@ final class SharePolicy
      * @param list<DeviceKind> $allowedDeviceKinds
      * @param list<string> $allowedWorkloads
      * @param list<string> $allowedStorageShares
+     * @param list<string> $allowedGuestApplications
      */
     public function __construct(
         public readonly bool $networkEnabled = false,
@@ -35,6 +38,11 @@ final class SharePolicy
         public readonly int $maxSharedRamBytes = 1_073_741_824,
         public readonly float $minHostFreeRamPercent = 20.0,
         public readonly bool $allowRamPoolOnBattery = false,
+        public readonly bool $wanEnabled = false,
+        public readonly bool $allowGuestSharing = false,
+        public readonly int $maxConcurrentGuests = 1,
+        public readonly int $maxWanBitrateKbps = 25_000,
+        public readonly array $allowedGuestApplications = [],
     ) {
     }
 
@@ -68,7 +76,11 @@ final class SharePolicy
      *   share_id?: string,
      *   transfer_bytes?: int,
      *   projected_ram_bytes?: int,
-     *   host_free_ram_percent?: float
+     *   host_free_ram_percent?: float,
+     *   network_scope?: NetworkScope,
+     *   application_id?: string,
+     *   active_guest_count?: int,
+     *   now_unix?: int
      * } $context
      */
     public function authorize(TrustedPeer $peer, CapabilityScope $scope, array $context = []): PolicyDecision
@@ -82,6 +94,36 @@ final class SharePolicy
         if ($peer->revoked) {
             return new PolicyDecision(false, 'Peer has been revoked.');
         }
+        if ($peer->isExpired($context['now_unix'] ?? null)) {
+            return new PolicyDecision(false, 'Peer trust grant has expired.');
+        }
+
+        $netScope = $context['network_scope'] ?? null;
+        if (($netScope === NetworkScope::WanDirect || $netScope === NetworkScope::WanRelayed) && !$this->wanEnabled) {
+            return new PolicyDecision(false, 'WAN/internet sharing is disabled by default.');
+        }
+
+        if ($peer->trustTier !== PeerTrustTier::OwnerDevice) {
+            if (!$this->allowGuestSharing) {
+                return new PolicyDecision(false, 'Guest/friend sharing is disabled by default.');
+            }
+            if ($peer->trustTier === PeerTrustTier::TimeBoxedGuest && in_array($scope, GuestSessionManager::FORBIDDEN_GUEST_SCOPES, true)) {
+                return new PolicyDecision(false, "Guest peers cannot use privileged scope '{$scope->value}'.");
+            }
+            if (isset($context['active_guest_count']) && (int) $context['active_guest_count'] > $this->maxConcurrentGuests) {
+                return new PolicyDecision(false, 'Maximum concurrent guest limit reached.');
+            }
+            if (isset($context['application_id'])) {
+                $appId = (string) $context['application_id'];
+                if ($this->allowedGuestApplications !== [] && !in_array($appId, $this->allowedGuestApplications, true)) {
+                    return new PolicyDecision(false, "Application '{$appId}' is not allowlisted for guest access.");
+                }
+                if ($peer->allowedApplications !== [] && !in_array($appId, $peer->allowedApplications, true)) {
+                    return new PolicyDecision(false, "Application '{$appId}' is not granted to this guest session.");
+                }
+            }
+        }
+
         if (!in_array($scope, $this->enabledScopes, true)) {
             return new PolicyDecision(false, "Host policy does not enable scope '{$scope->value}'.");
         }
