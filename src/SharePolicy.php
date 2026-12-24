@@ -32,6 +32,9 @@ final class SharePolicy
         public readonly array $allowedStorageShares = [],
         public readonly int $maxTransferBytesPerOp = 67_108_864,
         public readonly bool $allowStorageWriteOnBattery = false,
+        public readonly int $maxSharedRamBytes = 1_073_741_824,
+        public readonly float $minHostFreeRamPercent = 20.0,
+        public readonly bool $allowRamPoolOnBattery = false,
     ) {
     }
 
@@ -63,7 +66,9 @@ final class SharePolicy
      *   on_battery?: bool,
      *   battery_percent?: int,
      *   share_id?: string,
-     *   transfer_bytes?: int
+     *   transfer_bytes?: int,
+     *   projected_ram_bytes?: int,
+     *   host_free_ram_percent?: float
      * } $context
      */
     public function authorize(TrustedPeer $peer, CapabilityScope $scope, array $context = []): PolicyDecision
@@ -139,6 +144,33 @@ final class SharePolicy
                 && !$this->allowStorageWriteOnBattery
             ) {
                 return new PolicyDecision(false, 'Refusing remote storage write/delete while running on battery.');
+            }
+        }
+
+        if ($scope === CapabilityScope::RamPoolWrite) {
+            if (($context['on_battery'] ?? false) === true && !$this->allowRamPoolOnBattery) {
+                return new PolicyDecision(false, 'Refusing remote RAM allocation while running on battery.');
+            }
+
+            if (
+                $this->maxSharedRamBytes > 0
+                && isset($context['projected_ram_bytes'])
+                && (int) $context['projected_ram_bytes'] > $this->maxSharedRamBytes
+            ) {
+                return new PolicyDecision(
+                    false,
+                    "Projected RAM usage ({$context['projected_ram_bytes']} bytes) exceeds shared RAM cap ({$this->maxSharedRamBytes} bytes)."
+                );
+            }
+
+            if (
+                isset($context['host_free_ram_percent'])
+                && (float) $context['host_free_ram_percent'] < $this->minHostFreeRamPercent
+            ) {
+                return new PolicyDecision(
+                    false,
+                    "Host free RAM ({$context['host_free_ram_percent']}%) is below floor ({$this->minHostFreeRamPercent}%)."
+                );
             }
         }
 

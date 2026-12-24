@@ -227,4 +227,50 @@ final class SecurityTest extends TestCase
             'share_id' => 'models',
         ])->allowed);
     }
+
+    public function testSharePolicyEnforcesRamPoolCapPressureBatteryAndKillSwitch(): void
+    {
+        $readerId = DeviceIdentity::generate();
+        $writerId = DeviceIdentity::generate();
+        $trust = new TrustStore();
+        $reader = $trust->trust($readerId->publicKey, 'ram-reader', [CapabilityScope::RamPoolRead]);
+        $writer = $trust->trust($writerId->publicKey, 'ram-writer', [CapabilityScope::RamPoolRead, CapabilityScope::RamPoolWrite]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::RamPoolRead, CapabilityScope::RamPoolWrite],
+            maxSharedRamBytes: 1_048_576,
+            minHostFreeRamPercent: 25.0,
+            allowRamPoolOnBattery: false,
+        );
+
+        self::assertTrue($policy->authorize($reader, CapabilityScope::RamPoolRead, ['on_battery' => true])->allowed);
+        self::assertFalse($policy->authorize($reader, CapabilityScope::RamPoolWrite)->allowed);
+
+        self::assertFalse($policy->authorize($writer, CapabilityScope::RamPoolWrite, [
+            'on_battery' => true,
+            'projected_ram_bytes' => 4_096,
+            'host_free_ram_percent' => 50.0,
+        ])->allowed);
+
+        self::assertFalse($policy->authorize($writer, CapabilityScope::RamPoolWrite, [
+            'projected_ram_bytes' => 2_097_152,
+            'host_free_ram_percent' => 50.0,
+        ])->allowed);
+
+        self::assertFalse($policy->authorize($writer, CapabilityScope::RamPoolWrite, [
+            'projected_ram_bytes' => 65_536,
+            'host_free_ram_percent' => 15.0,
+        ])->allowed);
+
+        self::assertTrue($policy->authorize($writer, CapabilityScope::RamPoolWrite, [
+            'projected_ram_bytes' => 65_536,
+            'host_free_ram_percent' => 45.0,
+            'on_battery' => false,
+        ])->allowed);
+
+        $policy->triggerEmergencyStop();
+        self::assertFalse($policy->authorize($reader, CapabilityScope::RamPoolRead)->allowed);
+        self::assertFalse($policy->authorize($writer, CapabilityScope::RamPoolWrite)->allowed);
+    }
 }
