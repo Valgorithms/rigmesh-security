@@ -1,0 +1,38 @@
+{
+    "name": "valgorithms/rigmesh-security",
+    "description": "Ed25519 identity, one-time pairing, mutual-auth AEAD sessions, and capability-scoped SharePolicy for rigmesh.",
+    "type": "library",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-protocol.git"
+        }
+    ],
+    "require": {
+        "php": "^8.6",
+        "ext-sodium": "*",
+        "valgorithms/rigmesh-protocol": "dev-master"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0 || ^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Security\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Security\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}
