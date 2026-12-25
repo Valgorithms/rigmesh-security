@@ -23,6 +23,7 @@ final class SharePolicy
      * @param list<string> $allowedWorkloads
      * @param list<string> $allowedStorageShares
      * @param list<string> $allowedGuestApplications
+     * @param list<string> $allowedAudioDevices
      */
     public function __construct(
         public readonly bool $networkEnabled = false,
@@ -43,6 +44,9 @@ final class SharePolicy
         public readonly int $maxConcurrentGuests = 1,
         public readonly int $maxWanBitrateKbps = 25_000,
         public readonly array $allowedGuestApplications = [],
+        public readonly array $allowedAudioDevices = [],
+        public readonly bool $allowRemoteMicCapture = false,
+        public readonly int $maxAudioStreamBitrateKbps = 512,
     ) {
     }
 
@@ -212,6 +216,42 @@ final class SharePolicy
                 return new PolicyDecision(
                     false,
                     "Host free RAM ({$context['host_free_ram_percent']}%) is below floor ({$this->minHostFreeRamPercent}%)."
+                );
+            }
+        }
+
+        if (
+            $scope === CapabilityScope::AudioRead
+            || $scope === CapabilityScope::AudioWrite
+            || $scope === CapabilityScope::AudioControl
+        ) {
+            if (
+                isset($context['audio_device_id'])
+                && $this->allowedAudioDevices !== []
+                && !in_array((string) $context['audio_device_id'], $this->allowedAudioDevices, true)
+            ) {
+                return new PolicyDecision(false, "Audio device '{$context['audio_device_id']}' is not allowlisted.");
+            }
+        }
+
+        if ($scope === CapabilityScope::AudioRead) {
+            if (
+                ($context['audio_device_kind'] ?? null) === 'microphone'
+                && !$this->allowRemoteMicCapture
+            ) {
+                return new PolicyDecision(false, 'Remote microphone capture is disabled by host SharePolicy.');
+            }
+        }
+
+        if ($scope === CapabilityScope::AudioRead || $scope === CapabilityScope::AudioWrite) {
+            if (
+                $this->maxAudioStreamBitrateKbps > 0
+                && isset($context['audio_bitrate_kbps'])
+                && (int) $context['audio_bitrate_kbps'] > $this->maxAudioStreamBitrateKbps
+            ) {
+                return new PolicyDecision(
+                    false,
+                    "Audio bitrate ({$context['audio_bitrate_kbps']} kbps) exceeds cap ({$this->maxAudioStreamBitrateKbps} kbps)."
                 );
             }
         }
