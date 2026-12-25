@@ -302,7 +302,7 @@ final class SharePolicy
             if ($this->allowedLanTargets === []) {
                 return new PolicyDecision(false, 'LAN target forwarding is disabled (no allowlisted LAN targets).');
             }
-            if (($context['lan_target_matched'] ?? true) === false) {
+            if (($context['lan_target_matched'] ?? false) !== true) {
                 return new PolicyDecision(false, 'Requested LAN target is not allowlisted.');
             }
         }
@@ -338,8 +338,14 @@ final class SharePolicy
             if (!$this->allowVpnExit) {
                 return new PolicyDecision(false, 'L3 VPN exit routing is disabled by host SharePolicy.');
             }
-            if (($context['on_battery'] ?? false) === true && !$this->allowProxyOnBattery) {
-                return new PolicyDecision(false, 'Refusing VPN exit routing while running on battery.');
+            if (($context['on_battery'] ?? false) === true) {
+                if (!$this->allowProxyOnBattery) {
+                    return new PolicyDecision(false, 'Refusing VPN exit routing while running on battery.');
+                }
+                $pct = (int) ($context['battery_percent'] ?? 0);
+                if ($pct < $this->minBatteryPercent) {
+                    return new PolicyDecision(false, "Battery ({$pct}%) is below policy floor ({$this->minBatteryPercent}%).");
+                }
             }
             if (($context['on_metered_network'] ?? false) === true && !$this->allowProxyOnMetered) {
                 return new PolicyDecision(false, 'Refusing VPN exit routing on a metered network.');
