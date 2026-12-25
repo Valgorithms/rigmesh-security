@@ -24,6 +24,11 @@ final class GuestSessionManager
         CapabilityScope::StorageDelete,
         CapabilityScope::RamPoolWrite,
         CapabilityScope::AudioControl,
+        CapabilityScope::NetObserve,
+        CapabilityScope::NetTunnelLoopback,
+        CapabilityScope::NetLanForward,
+        CapabilityScope::NetInternetProxy,
+        CapabilityScope::NetVpnExit,
     ];
 
     /** @var array<string, array{grant: GuestSessionGrant, consumed: bool}> inviteCode => entry */

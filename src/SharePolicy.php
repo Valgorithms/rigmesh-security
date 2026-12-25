@@ -24,6 +24,9 @@ final class SharePolicy
      * @param list<string> $allowedStorageShares
      * @param list<string> $allowedGuestApplications
      * @param list<string> $allowedAudioDevices
+     * @param list<int> $allowedTunnelPorts
+     * @param list<string> $allowedLanTargets
+     * @param list<int> $allowedProxyPorts
      */
     public function __construct(
         public readonly bool $networkEnabled = false,
@@ -47,6 +50,15 @@ final class SharePolicy
         public readonly array $allowedAudioDevices = [],
         public readonly bool $allowRemoteMicCapture = false,
         public readonly int $maxAudioStreamBitrateKbps = 512,
+        public readonly array $allowedTunnelPorts = [],
+        public readonly array $allowedLanTargets = [],
+        public readonly bool $allowInternetProxy = false,
+        public readonly bool $allowProxyOnBattery = false,
+        public readonly bool $allowProxyOnMetered = false,
+        public readonly int $maxProxyBitrateKbps = 25_000,
+        public readonly int $maxConcurrentNetStreams = 64,
+        public readonly array $allowedProxyPorts = [80, 443],
+        public readonly bool $allowVpnExit = false,
     ) {
     }
 
@@ -253,6 +265,84 @@ final class SharePolicy
                     false,
                     "Audio bitrate ({$context['audio_bitrate_kbps']} kbps) exceeds cap ({$this->maxAudioStreamBitrateKbps} kbps)."
                 );
+            }
+        }
+
+        if (
+            $scope === CapabilityScope::NetTunnelLoopback
+            || $scope === CapabilityScope::NetLanForward
+            || $scope === CapabilityScope::NetInternetProxy
+            || $scope === CapabilityScope::NetVpnExit
+        ) {
+            if (
+                $this->maxConcurrentNetStreams > 0
+                && isset($context['active_net_streams'])
+                && (int) $context['active_net_streams'] >= $this->maxConcurrentNetStreams
+            ) {
+                return new PolicyDecision(
+                    false,
+                    "Active network stream cap reached ({$this->maxConcurrentNetStreams})."
+                );
+            }
+        }
+
+        if ($scope === CapabilityScope::NetTunnelLoopback) {
+            if ($this->allowedTunnelPorts === []) {
+                return new PolicyDecision(false, 'No loopback tunnel target ports are allowlisted.');
+            }
+            if (isset($context['target_port'])) {
+                $port = (int) $context['target_port'];
+                if ($port < 1024 || $port > 65535 || !in_array($port, $this->allowedTunnelPorts, true)) {
+                    return new PolicyDecision(false, "Loopback tunnel port {$port} is not allowlisted.");
+                }
+            }
+        }
+
+        if ($scope === CapabilityScope::NetLanForward) {
+            if ($this->allowedLanTargets === []) {
+                return new PolicyDecision(false, 'LAN target forwarding is disabled (no allowlisted LAN targets).');
+            }
+            if (($context['lan_target_matched'] ?? true) === false) {
+                return new PolicyDecision(false, 'Requested LAN target is not allowlisted.');
+            }
+        }
+
+        if ($scope === CapabilityScope::NetInternetProxy) {
+            if (!$this->allowInternetProxy) {
+                return new PolicyDecision(false, 'Internet exit proxy is disabled by host SharePolicy.');
+            }
+            if (($context['on_battery'] ?? false) === true) {
+                if (!$this->allowProxyOnBattery) {
+                    return new PolicyDecision(false, 'Refusing internet proxy egress while running on battery.');
+                }
+                $pct = (int) ($context['battery_percent'] ?? 0);
+                if ($pct < $this->minBatteryPercent) {
+                    return new PolicyDecision(false, "Battery ({$pct}%) is below policy floor ({$this->minBatteryPercent}%).");
+                }
+            }
+            if (($context['on_metered_network'] ?? false) === true && !$this->allowProxyOnMetered) {
+                return new PolicyDecision(false, 'Refusing internet proxy egress on a metered network.');
+            }
+            if (($context['target_is_non_public'] ?? false) === true) {
+                return new PolicyDecision(false, 'Blocked non-public/private destination on internet proxy (SSRF guard).');
+            }
+            if (isset($context['target_port']) && $this->allowedProxyPorts !== []) {
+                $port = (int) $context['target_port'];
+                if (!in_array($port, $this->allowedProxyPorts, true)) {
+                    return new PolicyDecision(false, "Internet proxy destination port {$port} is not allowlisted.");
+                }
+            }
+        }
+
+        if ($scope === CapabilityScope::NetVpnExit) {
+            if (!$this->allowVpnExit) {
+                return new PolicyDecision(false, 'L3 VPN exit routing is disabled by host SharePolicy.');
+            }
+            if (($context['on_battery'] ?? false) === true && !$this->allowProxyOnBattery) {
+                return new PolicyDecision(false, 'Refusing VPN exit routing while running on battery.');
+            }
+            if (($context['on_metered_network'] ?? false) === true && !$this->allowProxyOnMetered) {
+                return new PolicyDecision(false, 'Refusing VPN exit routing on a metered network.');
             }
         }
 
