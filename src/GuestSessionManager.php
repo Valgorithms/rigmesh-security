@@ -23,6 +23,7 @@ final class GuestSessionManager
         CapabilityScope::StorageWrite,
         CapabilityScope::StorageDelete,
         CapabilityScope::RamPoolWrite,
+        CapabilityScope::AudioControl,
     ];
 
     /** @var array<string, array{grant: GuestSessionGrant, consumed: bool}> inviteCode => entry */
