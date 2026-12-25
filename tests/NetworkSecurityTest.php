@@ -197,9 +197,21 @@ final class NetworkSecurityTest extends TestCase
         self::assertTrue($policy->authorize($peer, CapabilityScope::NetTunnelLoopback, ['target_port' => 8080, 'network_scope' => NetworkScope::WanDirect])->allowed);
         self::assertFalse($policy->authorize($peer, CapabilityScope::NetTunnelLoopback, ['target_port' => 9090])->allowed);
 
-        // LAN forward requires match.
+        // LAN forward requires explicit match (missing lan_target_matched fails closed).
         self::assertTrue($policy->authorize($peer, CapabilityScope::NetLanForward, ['lan_target_matched' => true])->allowed);
         self::assertFalse($policy->authorize($peer, CapabilityScope::NetLanForward, ['lan_target_matched' => false])->allowed);
+        self::assertFalse($policy->authorize($peer, CapabilityScope::NetLanForward)->allowed);
+
+        // VPN exit enforces minBatteryPercent floor even when allowProxyOnBattery=true.
+        $vpnPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::NetVpnExit],
+            minBatteryPercent: 40,
+            allowProxyOnBattery: true,
+            allowVpnExit: true,
+        );
+        self::assertTrue($vpnPolicy->authorize($peer, CapabilityScope::NetVpnExit, ['on_battery' => true, 'battery_percent' => 50])->allowed);
+        self::assertFalse($vpnPolicy->authorize($peer, CapabilityScope::NetVpnExit, ['on_battery' => true, 'battery_percent' => 25])->allowed);
 
         // Internet proxy: allowed on public port 443, blocked on non-public IP (SSRF), non-allowlisted port, battery, metered, or stream cap.
         self::assertTrue($policy->authorize($peer, CapabilityScope::NetInternetProxy, ['target_port' => 443, 'target_is_non_public' => false, 'active_net_streams' => 2])->allowed);
