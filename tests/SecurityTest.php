@@ -14,6 +14,7 @@ use Valgorithms\Rigmesh\Security\AuthRateLimiter;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\GuestSessionManager;
 use Valgorithms\Rigmesh\Security\PairingToken;
+use Valgorithms\Rigmesh\Security\SecureSession;
 use Valgorithms\Rigmesh\Security\SessionHandshake;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
@@ -279,23 +280,12 @@ final class SecurityTest extends TestCase
 
     public function testUdpSlidingReplayWindowHandlesOutOfOrderDuplicatesStaleAndTamperedPackets(): void
     {
-        $serverId = DeviceIdentity::generate();
-        $clientId = DeviceIdentity::generate();
+        self::assertSame(512, SecureSession::REPLAY_WINDOW_SIZE);
 
-        $serverTrust = new TrustStore();
-        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::StreamView]);
-
-        $clientTrust = new TrustStore();
-        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::StreamView]);
-
-        $serverHs = new SessionHandshake($serverId, $serverTrust, isServer: true);
-        $clientHs = new SessionHandshake($clientId, $clientTrust, isServer: false);
-
-        $serverSession = $serverHs->complete($clientHs->createHello(), allowOutOfOrderWindow: true);
-        $clientSession = $clientHs->complete($serverHs->createHello(), allowOutOfOrderWindow: true);
+        [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: true);
 
         $packets = [];
-        for ($i = 1; $i <= 70; $i++) {
+        for ($i = 1; $i <= 520; $i++) {
             $packets[$i] = $clientSession->encrypt("frame-{$i}");
         }
 
@@ -313,7 +303,7 @@ final class SecurityTest extends TestCase
         }
 
         // Tampered high-sequence packet must NOT shift the replay window
-        $tamperedHigh = $packets[70];
+        $tamperedHigh = $packets[520];
         $tamperedHigh[strlen($tamperedHigh) - 1] = chr(ord($tamperedHigh[strlen($tamperedHigh) - 1]) ^ 0xFF);
         try {
             $serverSession->decrypt($tamperedHigh);
@@ -322,19 +312,321 @@ final class SecurityTest extends TestCase
             self::assertStringContainsString('authentication', $e->getMessage());
         }
 
-        // Packet 4 must still be accepted because tampered packet 70 never shifted window
+        // Packet 4 must still be accepted because tampered packet 520 never shifted window
         self::assertSame('frame-4', $serverSession->decrypt($packets[4]));
 
-        // Advance to packet 69, then confirm packet 5 (diff = 64) is stale and packet 6 (diff = 63) is accepted
-        self::assertSame('frame-69', $serverSession->decrypt($packets[69]));
+        // Advance to packet 517, then confirm packet 5 (diff = 512) is stale and packet 6 (diff = 511) is accepted
+        self::assertSame('frame-517', $serverSession->decrypt($packets[517]));
         try {
             $serverSession->decrypt($packets[5]);
-            self::fail('Expected stale packet outside 64-packet window to be rejected.');
+            self::fail('Expected stale packet outside 512-packet window to be rejected.');
         } catch (RuntimeException $e) {
             self::assertStringContainsString('window', $e->getMessage());
         }
         self::assertSame('frame-6', $serverSession->decrypt($packets[6]));
-        self::assertSame('frame-70', $serverSession->decrypt($packets[70]));
+        self::assertSame('frame-520', $serverSession->decrypt($packets[520]));
+    }
+
+    public function testReplayWindowAcceptsOutOfOrderAndRejectsDuplicatesAcrossWordBoundaries(): void
+    {
+        [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: true);
+
+        $packets = [];
+        for ($i = 1; $i <= 512; $i++) {
+            $packets[$i] = $clientSession->encrypt("p-{$i}");
+        }
+
+        // Anchor recvSeq at 512
+        self::assertSame('p-512', $serverSession->decrypt($packets[512]));
+        self::assertSame(512, $serverSession->recvSeq());
+
+        // Out-of-order acceptance across 32-bit word boundaries and window edges
+        foreach ([1, 31, 32, 63, 64, 128, 255, 511] as $diff) {
+            $seq = 512 - $diff;
+            self::assertSame("p-{$seq}", $serverSession->decrypt($packets[$seq]), "Expected diff={$diff} (seq={$seq}) to be accepted.");
+            self::assertSame(512, $serverSession->recvSeq());
+        }
+
+        // Duplicate rejection at diff = 0 and across word boundaries
+        foreach ([0, 31, 32, 64, 255, 511] as $diff) {
+            $seq = 512 - $diff;
+            try {
+                $serverSession->decrypt($packets[$seq]);
+                self::fail("Expected duplicate rejection for diff={$diff} (seq={$seq}).");
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('duplicate', $e->getMessage());
+            }
+        }
+    }
+
+    public function testReplayWindowRejectsStalePacketsBeyondWindow(): void
+    {
+        [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: true);
+
+        $packets = [];
+        for ($i = 1; $i <= 1001; $i++) {
+            $packets[$i] = $clientSession->encrypt("s-{$i}");
+        }
+
+        self::assertSame('s-1001', $serverSession->decrypt($packets[1001]));
+
+        // Stale rejection at diff = 512 and diff = 1000
+        foreach ([512, 1000] as $diff) {
+            $seq = 1001 - $diff;
+            try {
+                $serverSession->decrypt($packets[$seq]);
+                self::fail("Expected stale rejection for diff={$diff} (seq={$seq}).");
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('window', $e->getMessage());
+            }
+        }
+
+        // Boundary diff = 511 is still accepted, then rejected as duplicate
+        self::assertSame('s-490', $serverSession->decrypt($packets[490]));
+        try {
+            $serverSession->decrypt($packets[490]);
+            self::fail('Expected duplicate rejection for boundary seq=490.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('duplicate', $e->getMessage());
+        }
+    }
+
+    public function testReplayWindowLargeForwardJumpsPreserveAndDropBitsAccurately(): void
+    {
+        $cases = [
+            // shift = 31 (within word 0, crosses nothing; tests bit 0 -> bit 31)
+            [
+                'seen' => [1, 2, 3],
+                'jumpTo' => 34, // shift = 31 from 3
+                'expectDuplicate' => [1, 2, 3, 34],
+                'expectAccepted' => [4, 33],
+                'expectStale' => [],
+            ],
+            // shift = 32 (exact 1-word shift)
+            [
+                'seen' => [1, 2],
+                'jumpTo' => 34, // shift = 32 from 2
+                'expectDuplicate' => [1, 2, 34],
+                'expectAccepted' => [3, 33],
+                'expectStale' => [],
+            ],
+            // shift = 33 (word + bit carry crossing boundary)
+            [
+                'seen' => [31, 32, 33, 64, 65],
+                'jumpTo' => 98, // shift = 33 from 65
+                'expectDuplicate' => [31, 32, 33, 64, 65, 98],
+                'expectAccepted' => [30, 34, 63, 66],
+                'expectStale' => [],
+            ],
+            // shift = 64 (exact 2-word shift)
+            [
+                'seen' => [1, 33],
+                'jumpTo' => 97, // shift = 64 from 33
+                'expectDuplicate' => [1, 33, 97],
+                'expectAccepted' => [32, 34, 96],
+                'expectStale' => [],
+            ],
+            // shift = 511 (old diff=0 lands on exact bit 511; old diff=1 drops off to 512)
+            [
+                'seen' => [1, 2],
+                'jumpTo' => 513, // shift = 511 from 2 -> seq=2 at diff=511, seq=1 at diff=512 (dropped)
+                'expectDuplicate' => [2, 513],
+                'expectAccepted' => [3, 512],
+                'expectStale' => [1],
+            ],
+            // shift = 512 (clears entire previous window)
+            [
+                'seen' => [1, 2],
+                'jumpTo' => 514, // shift = 512 from 2 -> seq=2 at diff=512 (dropped)
+                'expectDuplicate' => [514],
+                'expectAccepted' => [3, 513],
+                'expectStale' => [1, 2],
+            ],
+            // shift = 1000 (large reset jump)
+            [
+                'seen' => [1],
+                'jumpTo' => 1001, // shift = 1000 from 1
+                'expectDuplicate' => [1001],
+                'expectAccepted' => [490, 1000],
+                'expectStale' => [1, 489],
+            ],
+        ];
+
+        foreach ($cases as $case) {
+            [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: true);
+            $maxSeq = $case['jumpTo'];
+            $packets = [];
+            for ($i = 1; $i <= $maxSeq; $i++) {
+                $packets[$i] = $clientSession->encrypt("j-{$i}");
+            }
+
+            foreach ($case['seen'] as $seq) {
+                self::assertSame("j-{$seq}", $serverSession->decrypt($packets[$seq]));
+            }
+            self::assertSame("j-{$maxSeq}", $serverSession->decrypt($packets[$maxSeq]));
+
+            foreach ($case['expectDuplicate'] as $seq) {
+                try {
+                    $serverSession->decrypt($packets[$seq]);
+                    self::fail("Expected duplicate rejection for seq={$seq} after jumpTo={$maxSeq}.");
+                } catch (RuntimeException $e) {
+                    self::assertStringContainsString('duplicate', $e->getMessage());
+                }
+            }
+
+            foreach ($case['expectStale'] as $seq) {
+                try {
+                    $serverSession->decrypt($packets[$seq]);
+                    self::fail("Expected stale rejection for seq={$seq} after jumpTo={$maxSeq}.");
+                } catch (RuntimeException $e) {
+                    self::assertStringContainsString('window', $e->getMessage());
+                }
+            }
+
+            foreach ($case['expectAccepted'] as $seq) {
+                self::assertSame("j-{$seq}", $serverSession->decrypt($packets[$seq]), "Expected acceptance for seq={$seq} after jumpTo={$maxSeq}.");
+            }
+        }
+    }
+
+    public function testReplayWindowBitCarryPreservesExactEdgeAcrossConsecutiveShifts(): void
+    {
+        [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: true);
+
+        $packets = [];
+        for ($i = 1; $i <= 560; $i++) {
+            $packets[$i] = $clientSession->encrypt("c-{$i}");
+        }
+
+        // Seed packet 1, then step across word boundaries by 31, 1, 32, 447 (total shift = 511 -> seq=512)
+        self::assertSame('c-1', $serverSession->decrypt($packets[1]));
+        self::assertSame('c-32', $serverSession->decrypt($packets[32]));   // shift 31
+        self::assertSame('c-33', $serverSession->decrypt($packets[33]));   // shift 1
+        self::assertSame('c-65', $serverSession->decrypt($packets[65]));   // shift 32
+        self::assertSame('c-512', $serverSession->decrypt($packets[512])); // shift 447
+
+        // Packet 1 is now at exact diff=511 and must still be recognized as duplicate
+        try {
+            $serverSession->decrypt($packets[1]);
+            self::fail('Expected duplicate rejection for seq=1 at exact diff=511.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('duplicate', $e->getMessage());
+        }
+
+        // Shifting by 1 more (to 513) drops seq=1 to diff=512 (stale) while keeping seq=32 (diff=481) seen
+        self::assertSame('c-513', $serverSession->decrypt($packets[513]));
+        try {
+            $serverSession->decrypt($packets[1]);
+            self::fail('Expected stale rejection for seq=1 after shifting to 513.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('window', $e->getMessage());
+        }
+        try {
+            $serverSession->decrypt($packets[32]);
+            self::fail('Expected duplicate rejection for seq=32 at diff=481.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('duplicate', $e->getMessage());
+        }
+    }
+
+    public function testFailedAeadTagDoesNotAdvanceRecvSeqOrSetReplayBit(): void
+    {
+        [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: true);
+
+        $packets = [];
+        for ($i = 1; $i <= 600; $i++) {
+            $packets[$i] = $clientSession->encrypt("t-{$i}");
+        }
+
+        // Tampered initial packet must not advance recvSeq from 0
+        $tamperedInitial = $packets[50];
+        $tamperedInitial[strlen($tamperedInitial) - 1] = chr(ord($tamperedInitial[strlen($tamperedInitial) - 1]) ^ 0xFF);
+        try {
+            $serverSession->decrypt($tamperedInitial);
+            self::fail('Expected AEAD failure for tampered initial packet.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('authentication', $e->getMessage());
+        }
+        self::assertSame(0, $serverSession->recvSeq());
+
+        // Legitimate packet 100 anchors recvSeq at 100
+        self::assertSame('t-100', $serverSession->decrypt($packets[100]));
+        self::assertSame(100, $serverSession->recvSeq());
+
+        // Tampered in-window unseen packet 50 must not set its replay bit
+        try {
+            $serverSession->decrypt($tamperedInitial);
+            self::fail('Expected AEAD failure for tampered in-window packet.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('authentication', $e->getMessage());
+        }
+        self::assertSame(100, $serverSession->recvSeq());
+        self::assertSame('t-50', $serverSession->decrypt($packets[50]));
+
+        // Tampered high-sequence packet 600 must not shift window or advance recvSeq
+        $tamperedHigh = $packets[600];
+        $tamperedHigh[strlen($tamperedHigh) - 1] = chr(ord($tamperedHigh[strlen($tamperedHigh) - 1]) ^ 0xFF);
+        try {
+            $serverSession->decrypt($tamperedHigh);
+            self::fail('Expected AEAD failure for tampered high-sequence packet.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('authentication', $e->getMessage());
+        }
+        self::assertSame(100, $serverSession->recvSeq());
+        self::assertSame('t-600', $serverSession->decrypt($packets[600]));
+        self::assertSame(600, $serverSession->recvSeq());
+    }
+
+    public function testStrictSequentialModeRemainsUnchanged(): void
+    {
+        [$serverSession, $clientSession] = $this->createSessionPair(allowOutOfOrderWindow: false);
+
+        $p1 = $clientSession->encrypt('seq-1');
+        $p2 = $clientSession->encrypt('seq-2');
+        $p3 = $clientSession->encrypt('seq-3');
+
+        self::assertSame('seq-2', $serverSession->decrypt($p2));
+        self::assertSame(2, $serverSession->recvSeq());
+
+        try {
+            $serverSession->decrypt($p1);
+            self::fail('Expected strict sequential rejection for out-of-order packet.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('out-of-order', $e->getMessage());
+        }
+
+        try {
+            $serverSession->decrypt($p2);
+            self::fail('Expected strict sequential rejection for duplicate packet.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('Replay', $e->getMessage());
+        }
+
+        self::assertSame('seq-3', $serverSession->decrypt($p3));
+        self::assertSame(3, $serverSession->recvSeq());
+    }
+
+    /**
+     * @return array{0: SecureSession, 1: SecureSession}
+     */
+    private function createSessionPair(bool $allowOutOfOrderWindow): array
+    {
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::StreamView]);
+
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::StreamView]);
+
+        $serverHs = new SessionHandshake($serverId, $serverTrust, isServer: true);
+        $clientHs = new SessionHandshake($clientId, $clientTrust, isServer: false);
+
+        return [
+            $serverHs->complete($clientHs->createHello(), allowOutOfOrderWindow: $allowOutOfOrderWindow),
+            $clientHs->complete($serverHs->createHello(), allowOutOfOrderWindow: $allowOutOfOrderWindow),
+        ];
     }
 
     public function testHandshakeRejectsExpiredPeer(): void
