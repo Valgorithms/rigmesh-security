@@ -11,16 +11,22 @@ use Valgorithms\Rigmesh\Protocol\Enum\CipherSuite;
 /**
  * Forward-secret, mutually authenticated AEAD session supporting XChaCha20-Poly1305 (default),
  * hardware-accelerated AES-256-GCM, and AEGIS-256, with strict monotonic replay protection
- * (default for TCP) or a 64-packet anti-replay sliding window (for UDP/WAN), optional
+ * (default for TCP) or a 512-packet anti-replay sliding window (for UDP/WAN), optional
  * length-bucketed payload padding for public networks, and deterministic forward-secret rekeying.
  */
 final class SecureSession
 {
     public const int MAX_PADDING_BUCKET_BYTES = 4_096;
+    public const int REPLAY_WINDOW_SIZE = 512;
+
+    private const int REPLAY_WORD_BITS = 32;
+    private const int REPLAY_WORD_COUNT = self::REPLAY_WINDOW_SIZE / self::REPLAY_WORD_BITS;
+    private const int REPLAY_WORD_MASK = 0xFFFFFFFF;
 
     private int $sendSeq = 0;
     private int $recvSeq = 0;
-    private int $replayWindowMask = 0;
+    /** @var list<int> 16 x 32-bit words covering diffs [0, 511], masked to 0xFFFFFFFF */
+    private array $replayWindowWords = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     private int $bytesEncrypted = 0;
     private int $bytesDecrypted = 0;
 
@@ -181,10 +187,10 @@ final class SecureSession
             }
         } elseif ($this->recvSeq > 0 && $seq <= $this->recvSeq) {
             $diff = $this->recvSeq - $seq;
-            if ($diff >= 64) {
+            if ($diff >= self::REPLAY_WINDOW_SIZE) {
                 throw new RuntimeException('Replay or stale encrypted packet outside window rejected.');
             }
-            if (($this->replayWindowMask & (1 << $diff)) !== 0) {
+            if ($this->isReplayBitSet($diff)) {
                 throw new RuntimeException('Replay duplicate encrypted packet rejected.');
             }
         }
@@ -208,23 +214,67 @@ final class SecureSession
             $this->recvSeq = $seq;
         } elseif ($this->recvSeq === 0) {
             $this->recvSeq = $seq;
-            $this->replayWindowMask = 1;
+            $this->replayWindowWords[0] = 1;
         } elseif ($seq > $this->recvSeq) {
-            $shift = $seq - $this->recvSeq;
-            if ($shift >= 64) {
-                $this->replayWindowMask = 1;
-            } else {
-                $this->replayWindowMask = (($this->replayWindowMask << $shift) | 1);
-            }
+            $this->shiftReplayWindow($seq - $this->recvSeq);
             $this->recvSeq = $seq;
         } else {
-            $diff = $this->recvSeq - $seq;
-            $this->replayWindowMask |= (1 << $diff);
+            $this->setReplayBit($this->recvSeq - $seq);
         }
 
         $this->bytesDecrypted += strlen($inner);
 
         return $plaintext;
+    }
+
+    private function isReplayBitSet(int $diff): bool
+    {
+        $wordIdx = $diff >> 5;
+        $bitIdx = $diff & 31;
+
+        return (($this->replayWindowWords[$wordIdx] >> $bitIdx) & 1) !== 0;
+    }
+
+    private function setReplayBit(int $diff): void
+    {
+        $wordIdx = $diff >> 5;
+        $bitIdx = $diff & 31;
+        $this->replayWindowWords[$wordIdx] = ($this->replayWindowWords[$wordIdx] | (1 << $bitIdx)) & self::REPLAY_WORD_MASK;
+    }
+
+    private function shiftReplayWindow(int $shift): void
+    {
+        if ($shift >= self::REPLAY_WINDOW_SIZE) {
+            for ($i = 1; $i < self::REPLAY_WORD_COUNT; $i++) {
+                $this->replayWindowWords[$i] = 0;
+            }
+            $this->replayWindowWords[0] = 1;
+            return;
+        }
+
+        $wordShift = $shift >> 5;
+        $bitShift = $shift & 31;
+
+        if ($bitShift === 0) {
+            for ($i = self::REPLAY_WORD_COUNT - 1; $i >= $wordShift; $i--) {
+                $this->replayWindowWords[$i] = $this->replayWindowWords[$i - $wordShift];
+            }
+        } else {
+            $rightShift = self::REPLAY_WORD_BITS - $bitShift;
+            for ($i = self::REPLAY_WORD_COUNT - 1; $i >= $wordShift; $i--) {
+                $high = ($this->replayWindowWords[$i - $wordShift] << $bitShift) & self::REPLAY_WORD_MASK;
+                $low = $i > $wordShift
+                    ? ($this->replayWindowWords[$i - $wordShift - 1] >> $rightShift) & self::REPLAY_WORD_MASK
+                    : 0;
+                $this->replayWindowWords[$i] = ($high | $low) & self::REPLAY_WORD_MASK;
+            }
+        }
+
+        for ($i = $wordShift - 1; $i >= 0; $i--) {
+            $this->replayWindowWords[$i] = 0;
+        }
+
+        $this->replayWindowWords[0] |= 1;
     }
 
     private function buildNonce(string $salt, string $dirTag, string $seqBytes): string
