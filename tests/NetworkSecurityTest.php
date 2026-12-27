@@ -225,4 +225,57 @@ final class NetworkSecurityTest extends TestCase
         $policy->triggerEmergencyStop();
         self::assertFalse($policy->authorize($peer, CapabilityScope::NetInternetProxy, ['target_port' => 443])->allowed);
     }
+
+    public function testSharePolicyAllowsBluetoothShortRangeScopeWhileFailingClosedByDefault(): void
+    {
+        $peerId = DeviceIdentity::generate();
+        $trust = new TrustStore();
+        $peer = $trust->trust($peerId->publicKey, 'bt-peer', [
+            CapabilityScope::NetObserve,
+            CapabilityScope::NetTunnelLoopback,
+        ]);
+
+        // Default-closed SharePolicy denies Bluetooth scope when network sharing is off.
+        $defaultClosed = SharePolicy::localOnly();
+        self::assertFalse(
+            $defaultClosed->authorize($peer, CapabilityScope::NetTunnelLoopback, [
+                'target_port' => 8080,
+                'network_scope' => NetworkScope::Bluetooth,
+            ])->allowed
+        );
+
+        // Short-range Bluetooth scope works without wanEnabled=true, while WAN stays denied.
+        $btPolicy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::NetObserve, CapabilityScope::NetTunnelLoopback],
+            wanEnabled: false,
+            allowedTunnelPorts: [8080],
+        );
+        self::assertTrue(
+            $btPolicy->authorize($peer, CapabilityScope::NetTunnelLoopback, [
+                'target_port' => 8080,
+                'network_scope' => NetworkScope::Bluetooth,
+            ])->allowed
+        );
+        self::assertFalse(
+            $btPolicy->authorize($peer, CapabilityScope::NetTunnelLoopback, [
+                'target_port' => 9090,
+                'network_scope' => NetworkScope::Bluetooth,
+            ])->allowed
+        );
+        self::assertFalse(
+            $btPolicy->authorize($peer, CapabilityScope::NetTunnelLoopback, [
+                'target_port' => 8080,
+                'network_scope' => NetworkScope::WanDirect,
+            ])->allowed
+        );
+
+        $btPolicy->triggerEmergencyStop();
+        self::assertFalse(
+            $btPolicy->authorize($peer, CapabilityScope::NetTunnelLoopback, [
+                'target_port' => 8080,
+                'network_scope' => NetworkScope::Bluetooth,
+            ])->allowed
+        );
+    }
 }
