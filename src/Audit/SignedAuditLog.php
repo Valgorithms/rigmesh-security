@@ -129,13 +129,7 @@ final class SignedAuditLog
             // Re-check symlink status after opening/locking.
             self::assertSafePath($this->path);
 
-            rewind($handle);
-            $existing = stream_get_contents($handle);
-            if (!is_string($existing)) {
-                throw new RuntimeException('Failed to read existing audit log state.');
-            }
-
-            [$nextSeq, $prevHash, $needsLeadingNewline] = self::readChainTip($existing);
+            [$nextSeq, $prevHash, $needsLeadingNewline] = self::readChainTipFromHandle($handle);
 
             $publicKeyB64 = base64_encode($this->identity->publicKey);
             $body = [
@@ -247,7 +241,7 @@ final class SignedAuditLog
             ];
         }
 
-        if (!is_file($path) || !is_readable($path)) {
+        if (!is_file($path)) {
             return [
                 'ok' => false,
                 'entries_verified' => 0,
@@ -511,6 +505,42 @@ final class SignedAuditLog
         }
         if (is_dir($path)) {
             throw new RuntimeException('Audit log target must be a file, not a directory.');
+        }
+    }
+
+    /**
+     * Reads only the trailing JSONL record from an open file handle in O(1) amortized I/O,
+     * doubling the backward window only when a single tail record exceeds 8 KiB.
+     *
+     * @param resource $handle
+     * @return array{0: int, 1: string, 2: bool} [nextSeq, prevHash, needsLeadingNewline]
+     */
+    private static function readChainTipFromHandle($handle): array
+    {
+        $stat = fstat($handle);
+        $size = is_array($stat) ? (int) ($stat['size'] ?? 0) : 0;
+        if ($size <= 0) {
+            return [1, self::GENESIS_HASH, false];
+        }
+
+        $window = min($size, 8_192);
+        while (true) {
+            if (fseek($handle, -$window, SEEK_END) !== 0) {
+                throw new RuntimeException('Failed to seek audit log tail.');
+            }
+            $chunk = stream_get_contents($handle);
+            if (!is_string($chunk)) {
+                throw new RuntimeException('Failed to read existing audit log state.');
+            }
+            if ($window >= $size) {
+                return self::readChainTip($chunk);
+            }
+            $body = (string) preg_replace('/(?:\r?\n)$/', '', $chunk);
+            $nlPos = strrpos($body, "\n");
+            if ($nlPos !== false) {
+                return self::readChainTip(substr($chunk, $nlPos + 1));
+            }
+            $window = min($size, $window * 2);
         }
     }
 

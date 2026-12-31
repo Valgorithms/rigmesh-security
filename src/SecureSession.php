@@ -30,6 +30,10 @@ final class SecureSession
     private int $bytesEncrypted = 0;
     private int $bytesDecrypted = 0;
 
+    private readonly string $txNoncePrefix;
+    private readonly string $rxNoncePrefix;
+    private readonly int $tagBytes;
+
     public function __construct(
         public readonly string $remotePeerId,
         private readonly string $txKey,
@@ -54,6 +58,14 @@ final class SecureSession
         if (!self::isCipherAvailable($cipherSuite)) {
             throw new RuntimeException("Cipher suite '{$cipherSuite->value}' is not available on this host.");
         }
+
+        $this->txNoncePrefix = self::deriveNoncePrefix($cipherSuite, $txSalt, $txDirTag);
+        $this->rxNoncePrefix = self::deriveNoncePrefix($cipherSuite, $rxSalt, $rxDirTag);
+        $this->tagBytes = match ($cipherSuite) {
+            CipherSuite::XChaCha20Poly1305 => SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_ABYTES,
+            CipherSuite::Aes256Gcm => SODIUM_CRYPTO_AEAD_AES256GCM_ABYTES,
+            CipherSuite::Aegis256 => SODIUM_CRYPTO_AEAD_AEGIS256_ABYTES,
+        };
     }
 
     /**
@@ -143,7 +155,7 @@ final class SecureSession
         $seqBytes = pack('J', $seq);
         $ad = $this->txDirTag . $seqBytes;
         $inner = $this->applyPadding($plaintext);
-        $nonce = $this->buildNonce($this->txSalt, $this->txDirTag, $seqBytes);
+        $nonce = $this->txNoncePrefix . $seqBytes;
 
         $ciphertext = match ($this->cipherSuite) {
             CipherSuite::XChaCha20Poly1305 => sodium_crypto_aead_xchacha20poly1305_ietf_encrypt($inner, $ad, $nonce, $this->txKey),
@@ -162,13 +174,7 @@ final class SecureSession
      */
     public function decrypt(string $packet): string
     {
-        $tagBytes = match ($this->cipherSuite) {
-            CipherSuite::XChaCha20Poly1305 => SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_ABYTES,
-            CipherSuite::Aes256Gcm => SODIUM_CRYPTO_AEAD_AES256GCM_ABYTES,
-            CipherSuite::Aegis256 => SODIUM_CRYPTO_AEAD_AEGIS256_ABYTES,
-        };
-
-        if (strlen($packet) < 8 + $tagBytes) {
+        if (strlen($packet) < 8 + $this->tagBytes) {
             throw new RuntimeException('Encrypted packet too short.');
         }
 
@@ -196,7 +202,7 @@ final class SecureSession
         }
 
         $ciphertext = substr($packet, 8);
-        $nonce = $this->buildNonce($this->rxSalt, $this->rxDirTag, $seqBytes);
+        $nonce = $this->rxNoncePrefix . $seqBytes;
         $ad = $this->rxDirTag . $seqBytes;
 
         $inner = match ($this->cipherSuite) {
@@ -277,12 +283,12 @@ final class SecureSession
         $this->replayWindowWords[0] |= 1;
     }
 
-    private function buildNonce(string $salt, string $dirTag, string $seqBytes): string
+    private static function deriveNoncePrefix(CipherSuite $suite, string $salt, string $dirTag): string
     {
-        return match ($this->cipherSuite) {
-            CipherSuite::XChaCha20Poly1305 => $salt . $seqBytes, // 16 + 8 = 24 bytes
-            CipherSuite::Aes256Gcm => substr($salt, 0, 4) . $seqBytes, // 4 + 8 = 12 bytes
-            CipherSuite::Aegis256 => sodium_crypto_generichash('RIGMESH-AEGIS256-NPUB|' . $dirTag, $salt, 24) . $seqBytes, // 24 + 8 = 32 bytes
+        return match ($suite) {
+            CipherSuite::XChaCha20Poly1305 => $salt, // 16 + 8 = 24 bytes
+            CipherSuite::Aes256Gcm => substr($salt, 0, 4), // 4 + 8 = 12 bytes
+            CipherSuite::Aegis256 => sodium_crypto_generichash('RIGMESH-AEGIS256-NPUB|' . $dirTag, $salt, 24), // 24 + 8 = 32 bytes
         };
     }
 
